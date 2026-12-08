@@ -21,6 +21,19 @@ Test plan: `Tests\TestPlan.md`.
 - Targets: local + WinRM (`-ComputerName`, `-ListPath`, `-Credential`,
   `-ThrottleLimit`). Names meaning this computer run locally, never WinRM.
   Workgroup targets need TrustedHosts + `-Credential` (documented, not set).
+- AD discovery (`-ADServers`): ADSI DirectorySearcher, no RSAT module.
+  Enabled computer accounts with operatingSystem *Server*, whole current
+  domain by default; `-SearchBase` (OU DN) and `-Server` (DC or domain)
+  narrow or redirect it; `-Credential` is reused for LDAP when given.
+  Domain controllers are included. `-StaleDays 90` (default) skips accounts
+  whose lastLogonTimestamp (or whenCreated, if never logged on) is older;
+  0 disables. Skipped accounts never cause exit 2. AD names (dNSHostName,
+  else Name) merge with `-ComputerName` / `-ListPath`; dedupe matches a short
+  name against an FQDN's first label.
+- `-ListTargets`: resolve targets only, write
+  `Scan4TV-Targets-<COMPUTER>-<stamp>.csv` (Included + Reason per name),
+  no scan, exit 0. The targets CSV is also written on every `-ADServers`
+  scan as evidence of what was skipped and why.
 - Detection sources (all read-only):
   1. Uninstall registry keys: HKLM 64-bit, HKLM WOW6432Node, every loaded
      HKU hive (per-user installs).

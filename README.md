@@ -6,7 +6,15 @@ bulletin **TV-2026-1017** (CVE-2026-125690, CVSS 10.0, remote code execution).
 Part of the Tillnet toolset.
 
 Works on AD-joined and standalone/workgroup Windows Server, locally or over
-WinRM.
+WinRM. With `-ADServers` it discovers every server in Active Directory
+(ADSI, no RSAT module needed) and scans them all.
+
+AD discovery takes enabled computer accounts whose operating system contains
+"Server", including domain controllers. Accounts with no logon for
+`-StaleDays` (default 90) are skipped and listed with the reason.
+`lastLogonTimestamp` can lag up to 14 days, so keep `-StaleDays` well
+above that. A short name and an FQDN for the same server (`SRV01`,
+`srv01.corp.local`) are scanned once.
 
 ## What it checks
 
@@ -52,6 +60,13 @@ the vulnerable client without installing it.
 # Every server in a list (one name per line, '#' comments allowed)
 .\Scan4TV.ps1 -ListPath .\servers.txt -Verbose
 
+# All servers in Active Directory: preview the list first, then scan
+.\Scan4TV.ps1 -ADServers -ListTargets
+.\Scan4TV.ps1 -ADServers
+
+# One OU, servers that logged on within 60 days
+.\Scan4TV.ps1 -ADServers -SearchBase 'OU=Servers,DC=corp,DC=local' -StaleDays 60
+
 # Two servers, only C: and D:, skipping a backup folder
 .\Scan4TV.ps1 -ComputerName SRV01,SRV02 -Drives C,D -ExcludePath 'D:\Backup'
 
@@ -69,6 +84,11 @@ the vulnerable client without installing it.
 |------------------|--------------------------------------------------------------|---------|
 | `-ComputerName`  | One or more server names                                     | Local computer |
 | `-ListPath`      | Text file with one server name per line (must not be empty)  | - |
+| `-ADServers`     | Add every enabled AD computer account with a Server OS (DCs included) | off |
+| `-SearchBase`    | OU distinguished name for `-ADServers`                       | Domain root |
+| `-Server`        | Domain controller or domain for `-ADServers` (needed from a non-domain host, with `-Credential`) | This computer's domain |
+| `-StaleDays`     | Skip AD accounts with no logon for more than N days (0 = off) | 90 |
+| `-ListTargets`   | Resolve and list targets with a reason per name; no scan     | off |
 | `-Drives`        | Drive letters to walk: `C`, `C:` or `C:\`                    | All fixed drives |
 | `-ExcludePath`   | Paths to skip; each excludes itself and everything below it  | none |
 | `-ThrottleLimit` | Maximum parallel remote sessions (1-64)                      | 16 |
@@ -89,6 +109,11 @@ including your own. Re-enable the service after updating TeamViewer.
   header only after a script error.
 - `Reports\Scan4TV-<COMPUTER>-<yyyyMMdd-HHmmss-fff>.log`: transcript with a
   per-target summary and every hit.
+- `Reports\Scan4TV-Targets-<COMPUTER>-<yyyyMMdd-HHmmss-fff>.csv`: written by
+  `-ListTargets` and by every `-ADServers` scan. Columns: `Name, Target,
+  Source, OperatingSystem, LastLogon, Role, Included, Reason` (Included,
+  Included (Local), Stale, Disabled, Duplicate). Skipped names never count as
+  "not scanned".
 - Names are never reused (`-1`, `-2` ... suffix), so concurrent runs into a
   shared folder never overwrite evidence.
 

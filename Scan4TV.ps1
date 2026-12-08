@@ -24,7 +24,11 @@
       NotAffected    TeamViewer DEX, Frontline and Engage (bulletin section 5)
       Unknown        version not readable (archives, MSI files, damaged binaries)
 
-    Runs locally by default. With -ComputerName or -ListPath it runs remotely over WinRM.
+    Runs locally by default. With -ComputerName, -ListPath or -ADServers it runs remotely
+    over WinRM. -ADServers reads every enabled server computer account from Active
+    Directory (ADSI, no RSAT module needed), skips stale accounts (-StaleDays) and merges
+    the result with the other target sources. -ListTargets shows the resolved target list
+    with a reason per name and does not scan.
     Names that refer to this computer (localhost, ., 127.0.0.1, ::1, its own short or
     DNS name) are scanned locally instead of over WinRM.
 
@@ -45,6 +49,27 @@
 .PARAMETER ListPath
     Path to a text file with one server name per line. Blank lines and text after # are ignored.
     The file must contain at least one name.
+
+.PARAMETER ADServers
+    Add every enabled computer account in Active Directory whose operating system contains
+    "Server" (domain controllers included). Default scope: the whole current domain.
+
+.PARAMETER SearchBase
+    Distinguished name of the OU to search with -ADServers, for example
+    'OU=Servers,DC=corp,DC=local'. Default: the domain root.
+
+.PARAMETER Server
+    Domain controller or domain name to query with -ADServers. Default: the domain of this
+    computer. Needed (with -Credential) when the scanning host is not domain-joined.
+
+.PARAMETER StaleDays
+    With -ADServers, skip accounts whose last logon (lastLogonTimestamp, or creation date
+    when it never logged on) is older than this many days. 0 = no filter. Default: 90.
+    lastLogonTimestamp can lag up to 14 days, so keep this well above 14.
+
+.PARAMETER ListTargets
+    Resolve the targets (AD, list, names), write them to Scan4TV-Targets-<COMPUTER>-<stamp>.csv
+    with a reason per name, and stop without scanning. Exit code 0 unless input is invalid.
 
 .PARAMETER Drives
     Drive letters to scan for files, as C, C: or C:\. Default: all fixed drives.
@@ -81,6 +106,16 @@
     .\Scan4TV.ps1 -ListPath .\servers.txt -Verbose
 
     Scans every server in servers.txt and shows progress.
+
+.EXAMPLE
+    .\Scan4TV.ps1 -ADServers -ListTargets
+
+    Lists every server Active Directory knows about, with included / stale / disabled per name.
+
+.EXAMPLE
+    .\Scan4TV.ps1 -ADServers -SearchBase 'OU=Servers,DC=corp,DC=local' -StaleDays 60
+
+    Scans every server in one OU that logged on within the last 60 days.
 
 .EXAMPLE
     .\Scan4TV.ps1 -ComputerName SRV01,SRV02 -Drives C,D -ExcludePath 'D:\Backup'
@@ -133,6 +168,11 @@
       prompt per service or process. A process is only killed if its PID still runs the
       same executable. Findings still give exit 1 after a stop; a failed stop gives exit 2.
     - Workgroup targets: add them to WinRM TrustedHosts and pass -Credential.
+    - -ADServers: every -ADServers run also writes Scan4TV-Targets-<COMPUTER>-<stamp>.csv
+      (Name, Target, Source, OperatingSystem, LastLogon, Role, Included, Reason), so the
+      skipped stale / disabled / duplicate names are on record. Skipped names are never
+      counted as "not scanned". A short name and an FQDN with the same first label are
+      treated as one server. -Credential is also used for the LDAP bind when given.
     - Parameter binding errors (unknown parameter name, value of the wrong type) are raised
       by PowerShell before the script runs and exit with code 1, not 3.
 #>
@@ -146,6 +186,26 @@ param(
     # Text file with one server name per line; blank lines and text after # are ignored.
     [Parameter(Mandatory = $false)]
     [string]$ListPath,
+
+    # Add every enabled server computer account from Active Directory.
+    [Parameter(Mandatory = $false)]
+    [switch]$ADServers,
+
+    # OU distinguished name to search with -ADServers. Default: domain root.
+    [Parameter(Mandatory = $false)]
+    [string]$SearchBase,
+
+    # Domain controller or domain to query with -ADServers. Default: this computer's domain.
+    [Parameter(Mandatory = $false)]
+    [string]$Server,
+
+    # Skip AD accounts with no logon for more than this many days (0 = no filter).
+    [Parameter(Mandatory = $false)]
+    [int]$StaleDays = 90,
+
+    # Resolve and list the targets only; no scan.
+    [Parameter(Mandatory = $false)]
+    [switch]$ListTargets,
 
     # Drive letters to walk (C, C: or C:\). Default: all fixed drives on each target.
     [Parameter(Mandatory = $false)]
@@ -453,6 +513,86 @@ function New-ReportBaseName {
     throw "No free report name for '$Prefix' in $Folder"
 }
 
+function Get-ADTargetVerdict {
+    # Decides whether one AD computer record becomes a scan target. Record properties:
+    # Name, DnsHostName, OperatingSystem, UserAccountControl, LastLogonTimestamp (FileTime),
+    # WhenCreated. Disabled wins over stale; stale = older than StaleDays (0 = no filter).
+    param($Record, [datetime]$Now, [int]$StaleDays)
+    $uac    = [int]$Record.UserAccountControl
+    $target = if ($Record.DnsHostName) { [string]$Record.DnsHostName } else { [string]$Record.Name }
+    $role   = if ($uac -band 0x2000) { 'DomainController' } else { 'Server' }   # SERVER_TRUST_ACCOUNT
+    $last   = $null
+    if ($Record.LastLogonTimestamp) { $last = [datetime]::FromFileTimeUtc([long]$Record.LastLogonTimestamp) }
+    $reason = 'Included'
+    if ($uac -band 0x2) { $reason = 'Disabled' }                                 # ACCOUNTDISABLE
+    elseif ($StaleDays -gt 0) {
+        $limit = $Now.ToUniversalTime().AddDays(-$StaleDays)
+        if ($last) { if ($last -lt $limit) { $reason = 'Stale' } }
+        elseif ($Record.WhenCreated -and ([datetime]$Record.WhenCreated).ToUniversalTime() -lt $limit) { $reason = 'Stale (never logged on)' }
+    }
+    [pscustomobject]@{
+        Name            = [string]$Record.Name
+        Target          = $target
+        Source          = 'AD'
+        OperatingSystem = [string]$Record.OperatingSystem
+        LastLogon       = $(if ($last) { $last.ToString('yyyy-MM-dd') } else { '' })
+        Role            = $role
+        Included        = ($reason -eq 'Included')
+        Reason          = $reason
+    }
+}
+
+function Get-ADServerRecord {
+    # Reads computer accounts whose operatingSystem contains "Server" via ADSI (paged).
+    # Throws with an 'Active Directory' message when AD cannot be reached.
+    param([string]$SearchBase, [string]$Server, [System.Management.Automation.PSCredential]$Credential)
+    if (-not $Server -and -not (Get-CimInstance -ClassName Win32_ComputerSystem).PartOfDomain) {
+        throw 'Active Directory: this computer is not domain-joined. Use -Server <domain or DC> (with -Credential) to query a domain.'
+    }
+    $prefix = if ($Server) { "LDAP://$Server/" } else { 'LDAP://' }
+    try {
+        $newEntry = {
+            param([string]$Path)
+            if ($Credential) { New-Object System.DirectoryServices.DirectoryEntry -ArgumentList $Path, $Credential.UserName, $Credential.GetNetworkCredential().Password }
+            else { New-Object System.DirectoryServices.DirectoryEntry -ArgumentList $Path }
+        }
+        if (-not $SearchBase) { $SearchBase = [string](& $newEntry "${prefix}RootDSE").Properties['defaultNamingContext'][0] }
+        $searcher = New-Object System.DirectoryServices.DirectorySearcher -ArgumentList (& $newEntry "$prefix$SearchBase")
+        $searcher.Filter   = '(&(objectCategory=computer)(operatingSystem=*Server*))'
+        $searcher.PageSize = 1000
+        foreach ($p in 'name', 'dnshostname', 'operatingsystem', 'useraccountcontrol', 'lastlogontimestamp', 'whencreated') { [void]$searcher.PropertiesToLoad.Add($p) }
+        $results = $searcher.FindAll()
+        $records = foreach ($r in $results) {
+            $pr = $r.Properties
+            [pscustomobject]@{
+                Name               = [string]($pr['name'] | Select-Object -First 1)
+                DnsHostName        = [string]($pr['dnshostname'] | Select-Object -First 1)
+                OperatingSystem    = [string]($pr['operatingsystem'] | Select-Object -First 1)
+                UserAccountControl = [int]($pr['useraccountcontrol'] | Select-Object -First 1)
+                LastLogonTimestamp = ($pr['lastlogontimestamp'] | Select-Object -First 1)
+                WhenCreated        = ($pr['whencreated'] | Select-Object -First 1)
+            }
+        }
+        $results.Dispose()
+        Write-Verbose ("AD: {0} server account(s) under {1}{2}" -f @($records).Count, $prefix, $SearchBase)
+        , @($records)
+    }
+    catch { throw "Active Directory query failed ($prefix$SearchBase): $($_.Exception.Message)" }
+}
+
+function Test-DuplicateTarget {
+    # True when Name is already in Accepted: same name, or a short name matching the first
+    # label of an FQDN (SRV01 = srv01.corp.local). Two FQDNs are compared in full.
+    param([string]$Name, [System.Collections.Generic.List[string]]$Accepted)
+    $ic    = [System.StringComparison]::OrdinalIgnoreCase
+    $short = $Name.Split('.')[0]
+    foreach ($a in $Accepted) {
+        if ($a.Equals($Name, $ic)) { return $true }
+        if ((-not $a.Contains('.') -or -not $Name.Contains('.')) -and $a.Split('.')[0].Equals($short, $ic)) { return $true }
+    }
+    return $false
+}
+
 # -------------------------------------------------------------------------
 # Begin script body
 # -------------------------------------------------------------------------
@@ -466,6 +606,9 @@ $logPath           = $null
 $columns           = 'ComputerName', 'Status', 'Source', 'Category', 'Product', 'Version', 'Verdict', 'FixedIn', 'Path', 'Detail', 'Action'
 $csvHeader         = '"' + ($columns -join '","') + '"'
 $csvEncoding       = if ($PSVersionTable.PSVersion.Major -ge 6) { 'utf8BOM' } else { 'UTF8' }
+$targetsCsvPath    = $null
+$targetRows        = New-Object System.Collections.Generic.List[object]
+$targetColumns     = 'Name', 'Target', 'Source', 'OperatingSystem', 'LastLogon', 'Role', 'Included', 'Reason'
 $allFindings       = New-Object System.Collections.Generic.List[object]
 $statusRows        = New-Object System.Collections.Generic.List[object]
 $failed            = New-Object System.Collections.Generic.List[string]
@@ -482,8 +625,16 @@ try {
     if (-not (Test-Path -LiteralPath $OutputPath -PathType Container)) {
         New-Item -ItemType Directory -Path $OutputPath -Force -WhatIf:$false -Confirm:$false -ErrorAction Stop | Out-Null
     }
-    $baseName = New-ReportBaseName -Folder $OutputPath -Prefix "Scan4TV-$env:COMPUTERNAME-$(Get-Date -Format 'yyyyMMdd-HHmmss-fff')"
-    $csvPath  = Join-Path $OutputPath "$baseName.csv"
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+    if ($ListTargets) {
+        # Target listing only: the targets CSV is the evidence file, no scan report
+        $baseName       = New-ReportBaseName -Folder $OutputPath -Prefix "Scan4TV-Targets-$env:COMPUTERNAME-$stamp"
+        $targetsCsvPath = Join-Path $OutputPath "$baseName.csv"
+    }
+    else {
+        $baseName = New-ReportBaseName -Folder $OutputPath -Prefix "Scan4TV-$env:COMPUTERNAME-$stamp"
+        $csvPath  = Join-Path $OutputPath "$baseName.csv"
+    }
     $logPath  = Join-Path $OutputPath "$baseName.log"
     Start-Transcript -LiteralPath $logPath -Force -WhatIf:$false -Confirm:$false -ErrorAction Stop | Out-Null
     $transcriptStarted = $true
@@ -496,6 +647,8 @@ try {
     $ComputerName = @($ComputerName | ForEach-Object { ([string]$_) -split ',' } | Where-Object { $_.Trim() })
     $Drives       = @($Drives | ForEach-Object { ([string]$_) -split ',' } | Where-Object { $_.Trim() })
     if ($ThrottleLimit -lt 1 -or $ThrottleLimit -gt 64) { throw "ThrottleLimit must be 1-64, got $ThrottleLimit" }
+    if ($StaleDays -lt 0) { throw "StaleDays must be 0 or more, got $StaleDays" }
+    if (-not $ADServers -and ($SearchBase -or $Server)) { throw '-SearchBase and -Server only apply together with -ADServers' }
     foreach ($d in $Drives) {
         if ([string]$d -notmatch '^\s*[A-Za-z](:\\?)?\s*$') { throw "Invalid drive '$d'. Use a letter such as C, C: or C:\" }
     }
@@ -504,29 +657,66 @@ try {
 
     # --- Resolve target list ---------------------------------------------
     Write-Verbose '--- Resolving target list ---'
-    $targets = New-Object System.Collections.Generic.List[string]
-    $seen    = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    $names   = @()
+    # Candidates in order: ListPath, ComputerName, AD. Each becomes one target row.
+    $candidates = New-Object System.Collections.Generic.List[object]
+    $newRow = { param($n, $src) [pscustomobject]@{ Name = $n; Target = $n; Source = $src; OperatingSystem = ''; LastLogon = ''; Role = ''; Included = $true; Reason = 'Included' } }
     if ($PSBoundParameters.ContainsKey('ListPath')) {
         if (-not $ListPath -or -not (Test-Path -LiteralPath $ListPath -PathType Leaf)) { throw "ListPath not found: $ListPath" }
         $fromList = @(Get-Content -LiteralPath $ListPath -ErrorAction Stop |
             ForEach-Object { ($_ -replace '#.*$', '').Trim() } |
             Where-Object { $_ })
         if ($fromList.Count -eq 0) { throw "ListPath contains no target names: $ListPath" }
-        $names += $fromList
+        foreach ($n in $fromList) { $candidates.Add((& $newRow $n 'ListPath')) }
     }
-    if ($ComputerName) { $names += @($ComputerName | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ }) }
-    foreach ($n in $names) { if ($seen.Add($n)) { $targets.Add($n) } }
-    if ($targets.Count -eq 0) { $targets.Add($env:COMPUTERNAME) }
+    foreach ($n in @($ComputerName | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })) { $candidates.Add((& $newRow $n 'ComputerName')) }
+    if ($ADServers) {
+        $now = [datetime]::UtcNow
+        $adRows = @(Get-ADServerRecord -SearchBase $SearchBase -Server $Server -Credential $Credential |
+            ForEach-Object { Get-ADTargetVerdict -Record $_ -Now $now -StaleDays $StaleDays } | Sort-Object Target)
+        foreach ($row in $adRows) { $candidates.Add($row) }
+        Write-Host ("AD: {0} server account(s), {1} included, {2} stale, {3} disabled (StaleDays {4})" -f $adRows.Count,
+            @($adRows | Where-Object { $_.Included }).Count, @($adRows | Where-Object { $_.Reason -like 'Stale*' }).Count,
+            @($adRows | Where-Object { $_.Reason -eq 'Disabled' }).Count, $StaleDays)
+        if (-not $ListTargets) {
+            $tName          = New-ReportBaseName -Folder $OutputPath -Prefix "Scan4TV-Targets-$env:COMPUTERNAME-$stamp"
+            $targetsCsvPath = Join-Path $OutputPath "$tName.csv"
+        }
+    }
+    if ($candidates.Count -eq 0) { $candidates.Add((& $newRow $env:COMPUTERNAME 'Default')) }
 
     # Names that mean "this computer" are scanned in-process, never over WinRM
     $localNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($n in @('localhost', '.', '127.0.0.1', '::1', $env:COMPUTERNAME)) { [void]$localNames.Add($n) }
     $dnsDomain = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().DomainName
     if ($dnsDomain) { [void]$localNames.Add("$env:COMPUTERNAME.$dnsDomain") }
-    $localTargets  = @($targets | Where-Object { $localNames.Contains($_) })
-    $remoteTargets = @($targets | Where-Object { -not $localNames.Contains($_) })
-    Write-Verbose ("Targets: {0}" -f ($targets -join ', '))
+
+    # Dedupe: all local names collapse into one local target; remote names by Test-DuplicateTarget
+    $accepted     = New-Object System.Collections.Generic.List[string]
+    $localTargets = @()
+    foreach ($row in $candidates) {
+        if ($row.Included) {
+            if ($localNames.Contains($row.Target)) {
+                if ($localTargets.Count -gt 0) { $row.Included = $false; $row.Reason = 'Duplicate (Local)' }
+                else { $localTargets = @($row.Target); $row.Reason = 'Included (Local)' }
+            }
+            elseif (Test-DuplicateTarget -Name $row.Target -Accepted $accepted) { $row.Included = $false; $row.Reason = 'Duplicate' }
+            else { $accepted.Add($row.Target) }
+        }
+        $targetRows.Add($row)
+    }
+    $remoteTargets = @($accepted)
+    Write-Verbose ("Targets: {0}" -f ((@($localTargets) + $remoteTargets) -join ', '))
+
+    if ($ListTargets) {
+        foreach ($row in $targetRows) {
+            $tag = if ($row.Included) { 'Included' } else { 'Skipped' }
+            Write-Host ("  [{0}] {1} ({2}, {3})" -f $tag, $row.Target, $row.Source, $row.Reason)
+        }
+        Write-Host ("Listed {0} target(s): {1} to scan, {2} skipped. No scan was run." -f $targetRows.Count,
+            @($targetRows | Where-Object { $_.Included }).Count, @($targetRows | Where-Object { -not $_.Included }).Count)
+        $exitCode = 0
+        return
+    }
 
     # --- Scan ------------------------------------------------------------
     $statusRecords = New-Object System.Collections.Generic.List[object]
@@ -636,6 +826,23 @@ catch {
     throw
 }
 finally {
+    # --- Targets CSV (-ListTargets, or any -ADServers run) ----------------
+    if ($targetsCsvPath) {
+        $tErr = $null
+        if ($targetRows.Count -gt 0) {
+            $targetRows | Select-Object -Property $targetColumns |
+                Export-Csv -LiteralPath $targetsCsvPath -NoTypeInformation -Encoding $csvEncoding -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue -ErrorVariable tErr
+        }
+        else {
+            Set-Content -LiteralPath $targetsCsvPath -Value ('"' + ($targetColumns -join '","') + '"') -Encoding $csvEncoding -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue -ErrorVariable tErr
+        }
+        if ($tErr) {
+            Write-Warning ("Report could not be written: {0}" -f $tErr[0].Exception.Message)
+            $exitCode = 3
+        }
+        Write-Host ("Targets: {0}" -f $targetsCsvPath)
+    }
+
     # --- Report ----------------------------------------------------------
     if ($csvPath) {
         $rows = @()
@@ -667,8 +874,8 @@ finally {
             else                 { Write-Host ("No affected TeamViewer found on {0} scanned target(s)." -f $scannedCount) }
         }
         Write-Host ("Report: {0}" -f $csvPath)
-        Write-Host ("Log: {0}" -f $logPath)
     }
+    if ($logPath) { Write-Host ("Log: {0}" -f $logPath) }
     Write-Host ("Exit code: {0}" -f $exitCode)
     if ($transcriptStarted) {
         Write-Host '=== end ==='
