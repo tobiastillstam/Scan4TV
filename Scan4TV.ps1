@@ -575,9 +575,18 @@ function Get-ADServerRecord {
         }
         $results.Dispose()
         Write-Verbose ("AD: {0} server account(s) under {1}{2}" -f @($records).Count, $prefix, $SearchBase)
-        , @($records)
+        $records                                  # unrolled: one pipeline object per record
     }
     catch { throw "Active Directory query failed ($prefix$SearchBase): $($_.Exception.Message)" }
+}
+
+function Resolve-ADTargetRows {
+    # One target row per AD record, sorted by target. Flattens nested arrays, so the shape
+    # of the query output can never turn a whole record set into one "record".
+    param([object[]]$Records, [datetime]$Now, [int]$StaleDays)
+    @($Records | ForEach-Object { $_ }) | Where-Object { $null -ne $_ } |
+        ForEach-Object { Get-ADTargetVerdict -Record $_ -Now $Now -StaleDays $StaleDays } |
+        Sort-Object -Property Target
 }
 
 function Test-DuplicateTarget {
@@ -671,8 +680,8 @@ try {
     foreach ($n in @($ComputerName | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })) { $candidates.Add((& $newRow $n 'ComputerName')) }
     if ($ADServers) {
         $now = [datetime]::UtcNow
-        $adRows = @(Get-ADServerRecord -SearchBase $SearchBase -Server $Server -Credential $Credential |
-            ForEach-Object { Get-ADTargetVerdict -Record $_ -Now $now -StaleDays $StaleDays } | Sort-Object Target)
+        $adRecords = @(Get-ADServerRecord -SearchBase $SearchBase -Server $Server -Credential $Credential)
+        $adRows    = @(Resolve-ADTargetRows -Records $adRecords -Now $now -StaleDays $StaleDays)
         foreach ($row in $adRows) { $candidates.Add($row) }
         Write-Host ("AD: {0} server account(s), {1} included, {2} stale, {3} disabled (StaleDays {4})" -f $adRows.Count,
             @($adRows | Where-Object { $_.Included }).Count, @($adRows | Where-Object { $_.Reason -like 'Stale*' }).Count,
