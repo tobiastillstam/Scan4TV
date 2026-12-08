@@ -137,13 +137,15 @@
     Webpage       : https://tillnet.se
     GitHub        : https://github.com/tobiastillstam
     License       : MIT
-    Version       : 0.1.0
+    Version       : 0.2.0
     Date Created  : 2026-12-08
     Last Modified : 2026-12-08
 
     Change Log
     ----------
     0.1.0 (2026-12-08) - Initial release.
+    0.2.0 (2026-12-08) - AD discovery (-ADServers, -SearchBase, -Server, -StaleDays),
+                         -ListTargets and targets CSV, cross-source target dedupe.
 
     Operational notes:
     - Source: https://www.teamviewer.com/en/resources/trust-center/security-bulletins/tv-2026-1017/
